@@ -1,13 +1,26 @@
+import asyncio
 from aiogram import Bot, Dispatcher
+from aiogram.fsm.storage.memory import MemoryStorage
 from app.core.config import settings
+from app.core.database import async_session
 from app.bot.handlers import router as bot_router
 
 
-async def start_bot():
+async def db_middleware(handler, event, data):
+    """Inject SQLAlchemy session into every handler via data['session']."""
+    async with async_session() as session:
+        data["session"] = session
+        return await handler(event, data)
+
+
+def create_bot_and_dp():
     bot = Bot(token=settings.telegram_bot_token)
-    dp = Dispatcher()
+    dp = Dispatcher(storage=MemoryStorage())
+    dp.update.middleware(db_middleware)
     dp.include_router(bot_router)
-    # For polling (dev):
-    # await dp.start_polling(bot)
-    # For webhook in prod, use FastAPI integration
-    print("Bot started (placeholder)")
+    return bot, dp
+
+
+async def start_polling():
+    bot, dp = create_bot_and_dp()
+    await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
