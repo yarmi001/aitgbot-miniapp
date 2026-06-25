@@ -167,4 +167,4 @@ docker compose exec app alembic upgrade head
 | `RSS_SOURCES` | JSON-массив URL источников |
 | `PARSE_INTERVAL` | Интервал парсинга в секундах |
 | `OPENROUTER_API_KEY` | API ключ OpenRouter |
-| `OPENROUTER_MODEL` | Модель (по умолчанию `mistralai/mistral-7b-instruct`) |
+| `OPENROUTER_MODEL` | Модель (по умолчанию `openrouter/free`) |
