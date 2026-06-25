@@ -20,7 +20,7 @@ class Settings(BaseSettings):
     parse_interval: int = 3600
     # OpenRouter
     openrouter_api_key: str = ""
-    openrouter_model: str = "mistralai/mistral-7b-instruct"
+    openrouter_model: str = "openrouter/free"
 
     class Config:
         env_file = ".env"
