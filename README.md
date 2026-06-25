@@ -1,4 +1,4 @@
-# AI TG Bot + MiniApp — Backend Foundation
+# AI TG Bot + MiniApp — Backend
 
 ## Стек
 
@@ -11,6 +11,8 @@
 | Alembic | 1.13.x |
 | asyncpg | ≥0.30.0 |
 | feedparser | 6.0.x |
+| openai SDK | 1.35.x (OpenRouter) |
+| APScheduler | 3.10.x |
 | PostgreSQL | 16 |
 | Docker Compose | v2 |
 
@@ -21,35 +23,40 @@
 ```
 .
 ├── app/
-│   ├── main.py                  # FastAPI app, lifespan (бот + RSS планировщик)
+│   ├── main.py                      # FastAPI app, lifespan (бот + APScheduler)
 │   ├── core/
-│   │   ├── config.py            # Настройки через pydantic-settings + .env
-│   │   └── database.py          # Async SQLAlchemy engine, session factory
+│   │   ├── config.py                # Настройки через pydantic-settings + .env
+│   │   ├── database.py              # Async SQLAlchemy engine, session factory
+│   │   ├── llm.py                   # OpenRouter клиент, summarize_article()
+│   │   └── scheduler.py             # APScheduler: RSS parsing + digest check
 │   ├── models/
-│   │   └── __init__.py          # ORM-модели: User, Topic, Article,
-│   │                            #   UserSubscription, ReadHistory
+│   │   └── __init__.py              # ORM-модели всех таблиц
 │   ├── routers/
-│   │   ├── health.py            # GET /health
-│   │   └── articles.py          # GET /articles/
+│   │   ├── health.py                # GET /health
+│   │   ├── articles.py              # GET /articles/
+│   │   ├── api.py                   # REST API для Mini App (/api/*)
+│   │   └── schemas.py               # Pydantic схемы ответов
 │   ├── services/
-│   │   └── user_service.py      # Логика: get_or_create, subscribe,
-│   │                            #   unsubscribe, get_user_subscriptions
+│   │   ├── user_service.py          # CRUD пользователей и подписок
+│   │   └── digest_service.py        # Сборка и отправка дайджестов
 │   ├── parsers/
-│   │   ├── rss_parser.py        # feedparser + дедупликация по URL
-│   │   └── scheduler.py         # asyncio-цикл, запускается каждые PARSE_INTERVAL сек
+│   │   ├── rss_parser.py            # feedparser + AI summarization + дедуп
+│   │   └── scheduler.py             # (устарело, заменено core/scheduler.py)
 │   └── bot/
-│       ├── __init__.py          # Bot + Dispatcher + DB middleware (сессия в хендлер)
-│       └── handlers.py          # Команды: /start /topics /subscribe /unsubscribe /mysubs
+│       ├── instance.py              # Singleton Bot (get_bot/set_bot)
+│       ├── __init__.py              # Bot + Dispatcher + DB middleware
+│       ├── handlers.py              # Все команды бота
+│       └── states.py                # FSM States для /settings
 ├── alembic/
-│   ├── env.py                   # Async Alembic env с инжектом DATABASE_URL
+│   ├── env.py
 │   ├── script.py.mako
 │   └── versions/
-│       ├── 0001_init_tables.py  # Создаёт таблицы: users, topics, articles,
-│       │                        #   user_subscriptions, read_history
-│       └── 0002_seed_topics.py  # Засевает 8 начальных тем
+│       ├── 0001_init_tables.py      # Создаёт все 5 таблиц
+│       ├── 0002_seed_topics.py      # Засевает 8 тем
+│       └── 0003_user_digest_fields.py  # digest_time, digest_count, last_digest_at
 ├── alembic.ini
-├── docker-compose.yml           # Сервисы: app + db (PostgreSQL 16)
-├── Dockerfile                   # python:3.13-slim
+├── docker-compose.yml
+├── Dockerfile
 ├── .dockerignore
 ├── .gitignore
 ├── .env.example
@@ -62,24 +69,15 @@
 
 ### Таблицы
 
-- **users** — `id`, `tg_id` (unique), `settings` (JSON)
-- **topics** — `id`, `name` (unique)
-- **articles** — `id`, `url` (unique), `title`, `summary`, `topic_id`, `published_at`
-- **user_subscriptions** — `user_id` + `topic_id` (unique pair, M2M)
-- **read_history** — `user_id`, `article_id`, `read_at` (для статистики Mini App)
+- **users** — `id`, `tg_id`, `settings` (JSON), `digest_time`, `digest_count`, `last_digest_at`
+- **topics** — `id`, `name`
+- **articles** — `id`, `url`, `title`, `summary`, `topic_id`, `published_at`
+- **user_subscriptions** — `user_id` + `topic_id` (M2M)
+- **read_history** — `user_id`, `article_id`, `read_at`
 
 ### Начальные темы (seed)
 
 Технологии, Наука, Политика, Экономика, Спорт, Культура, Здоровье, Мир
-
----
-
-## API
-
-| Метод | Путь | Описание |
-|-------|------|----------|
-| GET | `/health` | Проверка состояния сервиса |
-| GET | `/articles/` | Список статей (параметр `limit`, по умолчанию 20) |
 
 ---
 
@@ -92,17 +90,50 @@
 | `/subscribe <id>` | Подписаться на тему |
 | `/unsubscribe <id>` | Отписаться от темы |
 | `/mysubs` | Список своих подписок |
+| `/digest` | Получить дайджест прямо сейчас |
+| `/latest` | Последние 5 статей без фильтра |
+| `/search <запрос>` | Поиск по заголовку и summary (ILIKE) |
+| `/settings` | Настройка времени и количества статей (FSM) |
+| `/cancel` | Отмена текущего FSM-диалога |
 
 ---
 
-## RSS-парсер
+## REST API для Mini App
 
-Парсит 3 источника по умолчанию:
-- `https://habr.com/ru/rss/all/all/`
-- `https://lenta.ru/rss/news`
-- `https://www.vedomosti.ru/rss/news`
+Все эндпоинты требуют заголовок `X-Telegram-Id: <tg_id>`.
 
-Логика: скачать → проверить URL в БД → если нет, сохранить сырой текст. Запускается автоматически при старте приложения каждые `PARSE_INTERVAL` секунд (по умолчанию 3600).
+| Метод | Путь | Описание |
+|-------|------|----------|
+| GET | `/health` | Проверка состояния |
+| GET | `/articles/` | Список всех статей (param: `limit`) |
+| GET | `/api/feed` | Лента по подпискам пользователя (params: `limit`, `offset`) |
+| GET | `/api/topics` | Все доступные темы |
+| GET | `/api/subscriptions` | Подписки текущего пользователя |
+| POST | `/api/subscriptions` | Подписаться `{"topic_id": N}` |
+| DELETE | `/api/subscriptions/{topic_id}` | Отписаться |
+| GET | `/api/settings` | Настройки дайджеста |
+| PUT | `/api/settings` | Обновить `digest_time`, `digest_count` |
+| GET | `/api/stats` | Статистика: прочитано, топ темы |
+
+---
+
+## AI Суммаризация
+
+При парсинге каждой новой статьи (если задан `OPENROUTER_API_KEY`):
+1. Текст отправляется в LLM через OpenRouter API
+2. LLM возвращает `summary` (2–3 предложения) и `topic` (категория)
+3. Статья сохраняется с готовым summary и привязкой к теме
+
+Без ключа — сохраняется первые 500 символов raw-текста.
+
+---
+
+## Фоновые задачи (APScheduler)
+
+| Задача | Расписание |
+|--------|-----------|
+| RSS парсинг | Каждые `PARSE_INTERVAL` секунд (по умолчанию 3600) |
+| Проверка дайджестов | Каждую минуту — рассылка пользователям у которых наступило `digest_time` |
 
 ---
 
@@ -111,12 +142,12 @@
 ```bash
 # 1. Скопировать и заполнить .env
 cp .env.example .env
-# Вставить TELEGRAM_BOT_TOKEN
+# Вставить TELEGRAM_BOT_TOKEN и OPENROUTER_API_KEY
 
 # 2. Поднять контейнеры
 docker compose up --build
 
-# 3. Применить миграции (в другом терминале)
+# 3. Применить миграции
 docker compose exec app alembic upgrade head
 ```
 
@@ -135,3 +166,5 @@ docker compose exec app alembic upgrade head
 | `DEBUG` | Режим отладки (true/false) |
 | `RSS_SOURCES` | JSON-массив URL источников |
 | `PARSE_INTERVAL` | Интервал парсинга в секундах |
+| `OPENROUTER_API_KEY` | API ключ OpenRouter |
+| `OPENROUTER_MODEL` | Модель (по умолчанию `mistralai/mistral-7b-instruct`) |

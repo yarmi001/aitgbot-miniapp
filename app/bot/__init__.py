@@ -3,6 +3,7 @@ from aiogram import Bot, Dispatcher
 from aiogram.fsm.storage.memory import MemoryStorage
 from app.core.config import settings
 from app.core.database import async_session
+from app.bot.instance import set_bot, get_bot
 from app.bot.handlers import router as bot_router
 
 
@@ -15,6 +16,7 @@ async def db_middleware(handler, event, data):
 
 def create_bot_and_dp():
     bot = Bot(token=settings.telegram_bot_token)
+    set_bot(bot)
     dp = Dispatcher(storage=MemoryStorage())
     dp.update.middleware(db_middleware)
     dp.include_router(bot_router)

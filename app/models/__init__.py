@@ -1,6 +1,7 @@
-from sqlalchemy import Column, Integer, String, Text, ForeignKey, DateTime, JSON
+from sqlalchemy import Column, Integer, String, Text, ForeignKey, DateTime, JSON, Time
 from sqlalchemy.orm import relationship, Mapped, mapped_column
 from sqlalchemy.sql import func
+from typing import Optional
 from app.core.database import Base
 
 
@@ -10,6 +11,11 @@ class User(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
     tg_id: Mapped[int] = mapped_column(Integer, unique=True, index=True, nullable=False)
     settings: Mapped[dict] = mapped_column(JSON, default={})
+
+    # Digest settings
+    digest_time: Mapped[Optional[str]] = mapped_column(String(5), nullable=True, default="09:00")  # "HH:MM"
+    digest_count: Mapped[int] = mapped_column(Integer, default=5)
+    last_digest_at: Mapped[Optional[DateTime]] = mapped_column(DateTime(timezone=True), nullable=True)
 
     subscriptions = relationship("UserSubscription", back_populates="user")
     read_history = relationship("ReadHistory", back_populates="user")
@@ -31,8 +37,8 @@ class Article(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
     url: Mapped[str] = mapped_column(String(500), unique=True, nullable=False, index=True)
     title: Mapped[str] = mapped_column(String(500), nullable=False)
-    summary: Mapped[str] = mapped_column(Text, nullable=True)
-    topic_id: Mapped[int] = mapped_column(ForeignKey("topics.id"), nullable=True)
+    summary: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    topic_id: Mapped[Optional[int]] = mapped_column(ForeignKey("topics.id"), nullable=True)
     published_at: Mapped[DateTime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
     topic = relationship("Topic", back_populates="articles")

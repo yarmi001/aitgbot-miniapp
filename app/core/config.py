@@ -18,6 +18,9 @@ class Settings(BaseSettings):
         "https://www.vedomosti.ru/rss/news",
     ]
     parse_interval: int = 3600
+    # OpenRouter
+    openrouter_api_key: str = ""
+    openrouter_model: str = "mistralai/mistral-7b-instruct"
 
     class Config:
         env_file = ".env"
