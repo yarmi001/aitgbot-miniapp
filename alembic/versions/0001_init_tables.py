@@ -19,7 +19,7 @@ def upgrade() -> None:
     op.create_table(
         "users",
         sa.Column("id", sa.Integer(), primary_key=True, index=True),
-        sa.Column("tg_id", sa.Integer(), unique=True, nullable=False, index=True),
+        sa.Column("tg_id", sa.BigInteger(), unique=True, nullable=False, index=True),
         sa.Column("settings", sa.JSON(), nullable=True, server_default="{}"),
     )
 

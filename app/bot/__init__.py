@@ -1,4 +1,5 @@
 import asyncio
+import logging
 from aiogram import Bot, Dispatcher
 from aiogram.fsm.storage.memory import MemoryStorage
 from app.core.config import settings
@@ -6,12 +7,19 @@ from app.core.database import async_session
 from app.bot.instance import set_bot, get_bot
 from app.bot.handlers import router as bot_router
 
+logger = logging.getLogger(__name__)
+
 
 async def db_middleware(handler, event, data):
-    """Inject SQLAlchemy session into every handler via data['session']."""
+    """Inject SQLAlchemy session into every handler. Rolls back on error."""
     async with async_session() as session:
         data["session"] = session
-        return await handler(event, data)
+        try:
+            return await handler(event, data)
+        except Exception as e:
+            await session.rollback()
+            logger.exception(f"Handler error, session rolled back: {e}")
+            raise
 
 
 def create_bot_and_dp():
