@@ -40,4 +40,6 @@ class UserSettingsIn(BaseModel):
 
 class StatsOut(BaseModel):
     total_read: int
-    top_topics: list[TopicOut]
+    top_topics: list[TopicOut] = []
+    """True once read_history starts being filled from Mini App (stage 3)."""
+    stage3_ready: bool = False

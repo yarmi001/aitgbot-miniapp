@@ -3,15 +3,14 @@ from typing import List
 
 
 class Settings(BaseSettings):
-    database_url: str = "postgresql+asyncpg://user:password@localhost:5432/newsdb"
-    postgres_user: str = "user"
-    postgres_password: str = "password"
+    database_url: str = "postgresql+asyncpg://postgres:postgres@localhost:5432/newsdb"
+    postgres_user: str = "postgres"
+    postgres_password: str = "postgres"
     postgres_db: str = "newsdb"
     telegram_bot_token: str = ""
-    telegram_webhook_url: str = ""
     fastapi_host: str = "0.0.0.0"
     fastapi_port: int = 8000
-    debug: bool = True
+    debug: bool = False
     rss_sources: List[str] = [
         "https://habr.com/ru/rss/all/all/",
         "https://lenta.ru/rss/news",
@@ -20,7 +19,7 @@ class Settings(BaseSettings):
     parse_interval: int = 3600
     # OpenRouter
     openrouter_api_key: str = ""
-    openrouter_model: str = "openrouter/free"
+    openrouter_model: str = "mistralai/mistral-7b-instruct:free"
 
     model_config = SettingsConfigDict(
         env_file=".env",

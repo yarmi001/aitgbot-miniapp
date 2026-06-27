@@ -1,6 +1,7 @@
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
+from sqlalchemy.orm import selectinload
 from app.core.database import get_db
 from app.models import Article
 from app.routers.schemas import ArticleOut
@@ -14,8 +15,11 @@ async def list_articles(
     offset: int = Query(0, ge=0),
     db: AsyncSession = Depends(get_db),
 ):
+    """All articles sorted by date (desc) for testing/admin purposes.
+    For personal feed, use /api/feed."""
     result = await db.execute(
         select(Article)
+        .options(selectinload(Article.topic))
         .order_by(Article.published_at.desc())
         .offset(offset)
         .limit(limit)

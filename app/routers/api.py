@@ -1,25 +1,34 @@
+import re
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func
+from sqlalchemy.orm import selectinload
 from app.core.database import get_db
 from app.models import User, Topic, Article, UserSubscription, ReadHistory
 from app.services.user_service import UserService
+from app.services.digest_service import DIGEST_MAX_COUNT
 from app.routers.schemas import (
     ArticleOut, TopicOut, SubscriptionIn,
     UserSettingsOut, UserSettingsIn, StatsOut,
 )
-import re
 
 router = APIRouter(prefix="/api", tags=["api"])
 
 
-async def get_current_user(
+async def get_authenticated_user(
     x_telegram_id: int = Header(..., description="Telegram user ID"),
     db: AsyncSession = Depends(get_db),
 ) -> User:
-    """Resolve user from X-Telegram-Id header. Creates user if not exists."""
-    user_service = UserService(db)
-    return await user_service.get_or_create_user(x_telegram_id)
+    """Resolve an EXISTING user from X-Telegram-Id. 404 if not registered.
+
+    Used for ALL endpoints (read + write). Avoids polluting users table on read.
+    For Mini App (stage 3) this must be replaced with initData HMAC verification.
+    """
+    result = await db.execute(select(User).where(User.tg_id == x_telegram_id))
+    user = result.scalar_one_or_none()
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found. Send /start to the bot first.")
+    return user
 
 
 # --- Feed ---
@@ -29,7 +38,7 @@ async def get_feed(
     limit: int = Query(20, ge=1, le=100),
     offset: int = Query(0, ge=0),
     db: AsyncSession = Depends(get_db),
-    user: User = Depends(get_current_user),
+    user: User = Depends(get_authenticated_user),
 ):
     """Personal feed: articles from user's subscribed topics."""
     subs = await db.execute(
@@ -41,6 +50,7 @@ async def get_feed(
     result = await db.execute(
         select(Article)
         .where(Article.topic_id.in_(topic_ids))
+        .options(selectinload(Article.topic))
         .order_by(Article.published_at.desc())
         .offset(offset)
         .limit(limit)
@@ -52,7 +62,7 @@ async def get_feed(
 
 @router.get("/topics", response_model=list[TopicOut])
 async def list_topics(db: AsyncSession = Depends(get_db)):
-    result = await db.execute(select(Topic).order_by(Topic.id))
+    result = await db.execute(select(Topic).order_by(Topic.name))
     return result.scalars().all()
 
 
@@ -61,20 +71,19 @@ async def list_topics(db: AsyncSession = Depends(get_db)):
 @router.get("/subscriptions", response_model=list[TopicOut])
 async def get_subscriptions(
     db: AsyncSession = Depends(get_db),
-    user: User = Depends(get_current_user),
+    user: User = Depends(get_authenticated_user),
 ):
-    user_service = UserService(db)
-    return await user_service.get_user_subscriptions(user.tg_id)
+    return await UserService(db).get_user_subscriptions(user.tg_id)
 
 
 @router.post("/subscriptions", status_code=201)
 async def add_subscription(
     body: SubscriptionIn,
     db: AsyncSession = Depends(get_db),
-    user: User = Depends(get_current_user),
+    user: User = Depends(get_authenticated_user),
 ):
-    user_service = UserService(db)
-    ok = await user_service.subscribe(user.tg_id, body.topic_id)
+    # /api write endpoints may auto-create user (Mini App stage 3 will gate this)
+    ok = await UserService(db).subscribe(user.tg_id, body.topic_id)
     if not ok:
         raise HTTPException(status_code=409, detail="Already subscribed or topic not found")
     return {"ok": True}
@@ -84,10 +93,9 @@ async def add_subscription(
 async def remove_subscription(
     topic_id: int,
     db: AsyncSession = Depends(get_db),
-    user: User = Depends(get_current_user),
+    user: User = Depends(get_authenticated_user),
 ):
-    user_service = UserService(db)
-    ok = await user_service.unsubscribe(user.tg_id, topic_id)
+    ok = await UserService(db).unsubscribe(user.tg_id, topic_id)
     if not ok:
         raise HTTPException(status_code=404, detail="Subscription not found")
     return {"ok": True}
@@ -96,7 +104,7 @@ async def remove_subscription(
 # --- Settings ---
 
 @router.get("/settings", response_model=UserSettingsOut)
-async def get_settings(user: User = Depends(get_current_user)):
+async def get_settings(user: User = Depends(get_authenticated_user)):
     return user
 
 
@@ -104,7 +112,7 @@ async def get_settings(user: User = Depends(get_current_user)):
 async def update_settings(
     body: UserSettingsIn,
     db: AsyncSession = Depends(get_db),
-    user: User = Depends(get_current_user),
+    user: User = Depends(get_authenticated_user),
 ):
     if body.digest_time is not None:
         if not re.match(r"^\d{2}:\d{2}$", body.digest_time):
@@ -114,28 +122,30 @@ async def update_settings(
             raise HTTPException(status_code=422, detail="Invalid time value")
         user.digest_time = body.digest_time
     if body.digest_count is not None:
-        if not (1 <= body.digest_count <= 100):
-            raise HTTPException(status_code=422, detail="digest_count must be 1-100")
+        if not (1 <= body.digest_count <= DIGEST_MAX_COUNT):
+            raise HTTPException(
+                status_code=422,
+                detail=f"digest_count must be 1-{DIGEST_MAX_COUNT}",
+            )
         user.digest_count = body.digest_count
     await db.commit()
     await db.refresh(user)
     return user
 
 
-# --- Stats ---
+# --- Stats (stage 3 placeholder) ---
 
 @router.get("/stats", response_model=StatsOut)
 async def get_stats(
     db: AsyncSession = Depends(get_db),
-    user: User = Depends(get_current_user),
+    user: User = Depends(get_authenticated_user),
 ):
-    # Total articles read
+    """Stage 3 placeholder. read_history is filled from Mini App, not yet wired."""
     total = await db.execute(
         select(func.count(ReadHistory.id)).where(ReadHistory.user_id == user.id)
     )
-    total_read = total.scalar_one()
+    total_read = total.scalar_one() or 0
 
-    # Top 3 topics by read count
     top = await db.execute(
         select(Topic, func.count(ReadHistory.id).label("cnt"))
         .join(Article, Article.topic_id == Topic.id)
@@ -146,5 +156,4 @@ async def get_stats(
         .limit(3)
     )
     top_topics = [row[0] for row in top.fetchall()]
-
-    return StatsOut(total_read=total_read, top_topics=top_topics)
+    return StatsOut(total_read=total_read, top_topics=top_topics, stage3_ready=False)

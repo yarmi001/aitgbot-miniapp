@@ -1,16 +1,22 @@
+import re
+import logging
 from aiogram import Router
 from aiogram.types import Message
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
+from sqlalchemy.orm import selectinload
 from app.services.user_service import UserService
-from app.services.digest_service import send_digest_to_user, get_digest_articles, format_digest_message
-from app.models import Article, User
+from app.services.digest_service import (
+    send_digest_to_user,
+    DIGEST_MAX_COUNT,
+)
+from app.models import Article
 from app.bot.states import SettingsForm
 from app.bot.instance import get_bot
-import re
 
+logger = logging.getLogger(__name__)
 router = Router()
 
 
@@ -33,8 +39,7 @@ async def cmd_start(message: Message, session: AsyncSession):
 
 @router.message(Command("topics"))
 async def cmd_topics(message: Message, session: AsyncSession):
-    user_service = UserService(session)
-    topics = await user_service.get_all_topics()
+    topics = await UserService(session).get_all_topics()
     if not topics:
         await message.answer("Тем пока нет.")
         return
@@ -51,13 +56,11 @@ async def cmd_subscribe(message: Message, session: AsyncSession):
     if len(parts) < 2 or not parts[1].isdigit():
         await message.answer("Использование: /subscribe <id темы>\nПосмотри /topics для списка.")
         return
-    topic_id = int(parts[1])
-    user_service = UserService(session)
-    ok = await user_service.subscribe(message.from_user.id, topic_id)
-    if ok:
-        await message.answer(f"Подписан на тему #{topic_id}.")
-    else:
-        await message.answer(f"Уже подписан или тема #{topic_id} не существует.")
+    ok = await UserService(session).subscribe(message.from_user.id, int(parts[1]))
+    await message.answer(
+        f"Подписан на тему #{parts[1]}." if ok
+        else f"Уже подписан или тема #{parts[1]} не существует."
+    )
 
 
 @router.message(Command("unsubscribe"))
@@ -66,19 +69,16 @@ async def cmd_unsubscribe(message: Message, session: AsyncSession):
     if len(parts) < 2 or not parts[1].isdigit():
         await message.answer("Использование: /unsubscribe <id темы>")
         return
-    topic_id = int(parts[1])
-    user_service = UserService(session)
-    ok = await user_service.unsubscribe(message.from_user.id, topic_id)
-    if ok:
-        await message.answer(f"Отписан от темы #{topic_id}.")
-    else:
-        await message.answer(f"Ты не был подписан на тему #{topic_id}.")
+    ok = await UserService(session).unsubscribe(message.from_user.id, int(parts[1]))
+    await message.answer(
+        f"Отписан от темы #{parts[1]}." if ok
+        else f"Ты не был подписан на тему #{parts[1]}."
+    )
 
 
 @router.message(Command("mysubs"))
 async def cmd_mysubs(message: Message, session: AsyncSession):
-    user_service = UserService(session)
-    topics = await user_service.get_user_subscriptions(message.from_user.id)
+    topics = await UserService(session).get_user_subscriptions(message.from_user.id)
     if not topics:
         await message.answer("У тебя нет подписок. Используй /topics и /subscribe <id>.")
         return
@@ -90,8 +90,7 @@ async def cmd_mysubs(message: Message, session: AsyncSession):
 
 @router.message(Command("digest"))
 async def cmd_digest(message: Message, session: AsyncSession):
-    user_service = UserService(session)
-    user = await user_service.get_or_create_user(message.from_user.id)
+    user = await UserService(session).get_or_create_user(message.from_user.id)
     bot = get_bot()
     if not bot:
         await message.answer("Бот недоступен.")
@@ -99,13 +98,22 @@ async def cmd_digest(message: Message, session: AsyncSession):
     await message.answer("Генерирую дайджест...")
     sent = await send_digest_to_user(bot, user, session)
     if not sent:
-        await message.answer("Не удалось отправить дайджест. Проверь подписки (/mysubs).")
+        # Either: user has no subscriptions, no new articles, or send failed.
+        # If user has 0 subs, say so explicitly for clarity.
+        subs = await UserService(session).get_user_subscriptions(message.from_user.id)
+        if not subs:
+            await message.answer("У тебя нет подписок. Используй /topics и /subscribe <id>.")
+        else:
+            await message.answer("Нет новых статей по твоим подпискам.")
 
 
 @router.message(Command("latest"))
 async def cmd_latest(message: Message, session: AsyncSession):
     result = await session.execute(
-        select(Article).order_by(Article.published_at.desc()).limit(5)
+        select(Article)
+        .options(selectinload(Article.topic))
+        .order_by(Article.published_at.desc())
+        .limit(5)
     )
     articles = result.scalars().all()
     if not articles:
@@ -131,6 +139,7 @@ async def cmd_search(message: Message, session: AsyncSession):
     query = parts[1].strip()
     result = await session.execute(
         select(Article)
+        .options(selectinload(Article.topic))
         .where(Article.title.ilike(f"%{query}%") | Article.summary.ilike(f"%{query}%"))
         .order_by(Article.published_at.desc())
         .limit(5)
@@ -154,23 +163,28 @@ async def cmd_search(message: Message, session: AsyncSession):
 
 @router.message(Command("settings"))
 async def cmd_settings(message: Message, state: FSMContext, session: AsyncSession):
-    user_service = UserService(session)
-    user = await user_service.get_or_create_user(message.from_user.id)
-    await message.answer(
-        f"<b>Текущие настройки:</b>\n"
-        f"  Время дайджеста: <b>{user.digest_time or '09:00'}</b> (UTC)\n"
-        f"  Количество статей: <b>{user.digest_count}</b>\n\n"
-        "Введи новое время в формате <b>HH:MM</b> (UTC), например: 08:30\n"
-        "Или /cancel для отмены.",
-        parse_mode="HTML"
-    )
+    user = await UserService(session).get_or_create_user(message.from_user.id)
+    if not user.digest_time:
+        await message.answer(
+            "Включить рассылку дайджестов?\n\n"
+            "Введи время в формате <b>HH:MM</b> (UTC), например: <b>08:30</b>\n"
+            "Или /cancel для отмены. Оставь 00:00 и я не буду слать дайджест.",
+            parse_mode="HTML"
+        )
+    else:
+        await message.answer(
+            f"<b>Текущие настройки:</b>\n"
+            f"  Время дайджеста: <b>{user.digest_time}</b> (UTC)\n"
+            f"  Количество статей: <b>{user.digest_count}</b>\n\n"
+            "Введи новое время в формате <b>HH:MM</b> (UTC) или /cancel.",
+            parse_mode="HTML"
+        )
     await state.set_state(SettingsForm.waiting_for_time)
 
 
 @router.message(Command("cancel"))
 async def cmd_cancel(message: Message, state: FSMContext):
-    current = await state.get_state()
-    if current:
+    if await state.get_state():
         await state.clear()
         await message.answer("Настройка отменена.")
     else:
@@ -189,8 +203,8 @@ async def process_settings_time(message: Message, state: FSMContext):
         return
     await state.update_data(digest_time=time_str)
     await message.answer(
-        f"Время установлено: <b>{time_str}</b> UTC.\n"
-        "Теперь введи количество статей в дайджесте (1–20):",
+        f"Время: <b>{time_str}</b> UTC.\n"
+        f"Теперь введи количество статей в дайджесте (1–{DIGEST_MAX_COUNT}):",
         parse_mode="HTML"
     )
     await state.set_state(SettingsForm.waiting_for_count)
@@ -199,23 +213,18 @@ async def process_settings_time(message: Message, state: FSMContext):
 @router.message(SettingsForm.waiting_for_count)
 async def process_settings_count(message: Message, state: FSMContext, session: AsyncSession):
     text = message.text.strip()
-    if not text.isdigit() or not (1 <= int(text) <= 20):
-        await message.answer("Введи число от 1 до 20.")
+    if not text.isdigit() or not (1 <= int(text) <= DIGEST_MAX_COUNT):
+        await message.answer(f"Введи число от 1 до {DIGEST_MAX_COUNT}.")
         return
     data = await state.get_data()
-    digest_time = data["digest_time"]
-    digest_count = int(text)
-
-    user_service = UserService(session)
-    user = await user_service.get_or_create_user(message.from_user.id)
-    user.digest_time = digest_time
-    user.digest_count = digest_count
+    user = await UserService(session).get_or_create_user(message.from_user.id)
+    user.digest_time = data["digest_time"]
+    user.digest_count = int(text)
     await session.commit()
     await state.clear()
-
     await message.answer(
         f"Настройки сохранены:\n"
-        f"  Время: <b>{digest_time}</b> UTC\n"
-        f"  Статей: <b>{digest_count}</b>",
+        f"  Время: <b>{user.digest_time}</b> UTC\n"
+        f"  Статей: <b>{user.digest_count}</b>",
         parse_mode="HTML"
     )

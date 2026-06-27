@@ -1,5 +1,5 @@
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, delete
+from sqlalchemy import select
 from app.models import User, Topic, UserSubscription
 
 
@@ -18,7 +18,7 @@ class UserService:
         return user
 
     async def get_all_topics(self) -> list[Topic]:
-        result = await self.session.execute(select(Topic).order_by(Topic.id))
+        result = await self.session.execute(select(Topic).order_by(Topic.name))
         return list(result.scalars().all())
 
     async def subscribe(self, tg_id: int, topic_id: int) -> bool:

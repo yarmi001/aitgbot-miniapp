@@ -12,8 +12,8 @@ class User(Base):
     tg_id: Mapped[int] = mapped_column(BigInteger, unique=True, index=True, nullable=False)
     settings: Mapped[dict] = mapped_column(JSON, default={})
 
-    # Digest settings
-    digest_time: Mapped[Optional[str]] = mapped_column(String(5), nullable=True, default="09:00")  # "HH:MM"
+    # Digest settings (opt-in — digest_time is NULL until /settings is set)
+    digest_time: Mapped[Optional[str]] = mapped_column(String(5), nullable=True, default=None)  # "HH:MM" or None
     digest_count: Mapped[int] = mapped_column(Integer, default=5)
     last_digest_at: Mapped[Optional[DateTime]] = mapped_column(DateTime(timezone=True), nullable=True)
 
