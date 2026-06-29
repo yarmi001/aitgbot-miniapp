@@ -25,14 +25,26 @@ router = Router()
 
 
 def _start_keyboard() -> InlineKeyboardMarkup | None:
-    """Attach an "Open Mini App" button when miniapp_url is set."""
-    if not settings.miniapp_url:
+    """Attach an "Open Mini App" button when miniapp_url is a valid HTTPS URL.
+
+    Important: Telegram's WebApp button REQUIRES an https:// URL.
+    Returning None for http:// or empty values means replies still go out,
+    but without the failing inline keyboard that would otherwise crash the update.
+    """
+    url = (settings.miniapp_url or "").strip()
+    if not url or not url.lower().startswith("https://"):
+        if url:
+            logger.warning(
+                "MINIAPP_URL=%r is not HTTPS — Telegram would reject the keyboard; "
+                "dropping it for this message to keep the command alive",
+                url,
+            )
         return None
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [InlineKeyboardButton(
                 text="Открыть Mini App",
-                web_app=WebAppInfo(url=settings.miniapp_url),
+                web_app=WebAppInfo(url=url),
             )]
         ]
     )

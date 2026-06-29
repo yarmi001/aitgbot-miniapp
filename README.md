@@ -115,6 +115,33 @@ npm run dev  # http://localhost:5173
 Vite dev-server делает запросы в `/api/*` напрямую к FastAPI; CORS для
 `localhost:5173` уже открыт в `app/main.py`.
 
+### HTTPS-туннель для локальной разработки
+
+Telegram WebApp требует **HTTPS** на URL кнопки. Для локальной отладки удобнее
+всего бесплатный SSH-туннель **localhost.run** — без аккаунта и без домена на
+каждый рестарт:
+
+```bash
+# В отдельном терминале docker compose должен быть запущен:
+ssh -R 80:localhost:8000 nokey@localhost.run
+# → "your tunnel is live at: https://xxxx.loca.lt"
+```
+
+Положи полученный HTTPS URL в `.env` и перезапусти приложение:
+
+```bash
+# .env
+MINIAPP_URL=https://xxxx.loca.lt/miniapp/
+
+docker compose restart app
+```
+
+Дымовой тест туннеля:
+```bash
+curl -sI -m 5 https://xxxx.loca.lt/health      # должен быть 200
+curl -sI -m 5 https://xxxx.loca.lt/miniapp/    # должен быть 200
+```
+
 ### Прод-деплой с одной точки
 
 Для опубликованного по HTTPS домена выставите:
@@ -131,18 +158,29 @@ nginx-reverse-proxy вполне подходят.
 ## Тестирование
 
 ```bash
-PYTHONPATH=. pytest          # 37 тестов
-PYTHONPATH=. pytest -m "asyncio"  # только async
+PYTHONPATH=. pytest          # 44 теста (5 файлов, ≈2 секунды)
+PYTHONPATH=. pytest -m "asyncio"   # только async
+PYTHONPATH=. pytest tests/test_auth_wire.py -v  # wire-format regression
 ```
 
 Покрывает:
-- `tests/test_auth.py` — HMAC-SHA256 initData (round-trip, tamper, expiry, unicode, missing fields)
-- `tests/test_user_service.py` — `get_or_create_user`, subscribe/unsubscribe, sort
-- `tests/test_digest.py` — фильтр по `last_digest_at`, skip empty, rollback при сбое `send_message`
-- `tests/test_rss_parser.py` — mocked aiohttp, batch dedup, AI on/off, case-insensitive topic lookup, устойчивость парсера к падению одного фида
-- `tests/test_api.py` — auth boundary (401 на отсутствие/мусор initData), `selectinload`, pagination, `/api/reads` идемпотентность, `/api/stats` после прочтения
+- `tests/test_auth.py` (10) — внутренний HMAC-SHA256 round-trip: tamper, expiry, unicode имена, отсутствие полей, лимит max_age.
+- `tests/test_auth_wire.py` (7) — **регрессионные тесты для wire-формата Telegram**. Генерируют payload строго как `Telegram.WebApp.initData` (URL-encoded, JSON без пробелов, sort-by-key) и проверяют что валидатор принимает такие строки. Защищают от повторения бага с `parse_qsl` который декодировал значения до HMAC.
+- `tests/test_user_service.py` (5) — `get_or_create_user`, subscribe/unsubscribe, sort by name, idempotency.
+- `tests/test_digest.py` (6) — фильтр по `last_digest_at`, skip-empty (не двигает timestamp), rollback при сбое `send_message`.
+- `tests/test_rss_parser.py` (6) — mocked aiohttp через `_do_fetch` патч, batch dedup, AI on/off, case-insensitive теми, устойчивость к падению одного фида.
+- `tests/test_api.py` (11) — auth boundary (401 на мусорный initData), `selectinload`, pagination, `/api/reads` идемпотентность, `/api/stats` после прочтения.
 
 Тесты используют SQLite в `:memory:`, не требуют запущенного Postgres.
+
+### Про "wire-format" тесты
+
+Тест `test_auth_wire.py` явно воспроизводит поведение Telegram WebApp SDK
+на стороне клиента: значения URL-encoded, JSON без пробелов
+(`separators=(',', ':')`), пары отсортированы по ключу. Без них внутренний
+тест `sign_init_data` + `validate_init_data` мог использовать декодированные
+значения, обе ошибки компенсировали друг друга, и self-test проходил — а
+реальный Telegram трафик возвращал 401. Эти тесты фиксируют контракт.
 
 ---
 
@@ -185,7 +223,9 @@ PYTHONPATH=. pytest -m "asyncio"  # только async
 │       └── 0004_digest_opt_in.py        # digest time NULL by default
 ├── tests/
 │   ├── conftest.py                      # SQLite + isolated DB per test
-│   └── test_auth.py / test_api.py / test_user_service.py / test_digest.py / test_rss_parser.py
+│   ├── test_auth.py                     # HMAC round-trip, tamper, expiry
+│   ├── test_auth_wire.py                # URL-encoded wire-format regression (real Telegram shape)
+│   ├── test_api.py / test_user_service.py / test_digest.py / test_rss_parser.py
 ├── Dockerfile                           # Multi-stage: builds Mini App, then backend
 ├── docker-compose.yml                   # db + app services
 ├── pyproject.toml                       # pytest config
@@ -235,16 +275,6 @@ PYTHONPATH=. pytest -m "asyncio"  # только async
 Безопасность:
 - Все `/api/*` проверяют HMAC-SHA256 подпись `initData` относительно токена бота.
 - Внешний ползователь не получит чужих подписок/настроек.
-
----
-
-## Ограничения и планы
-
-- **AI**: при отсутствии `OPENROUTER_API_KEY` используется fallback (первые 500 символов raw-текста), `topic_id` остаётся `NULL`.
-- **Polling, не Webhook**: на этапе 3 webhook не нужен. Если потребуется, см. `Bot.set_webhook()`.
-- **Read history** заполняется из Mini App через `/api/reads`. Без заходов в Mini App `/api/stats` вернёт `total_read=0`.
-- **Дифф фид по темам** работает через лёгкий case-insensitive lookup списка тем (`_load_topic_map`). Если модель вернёт «technology» вместо «Технологии» — статья останется без темы. Полное решение требует NLU.
-- **Тесты** покрывают backend и интеграцию Mini App → auth, но сам SPA тестируется вручную (Vitest feasible, см. `miniapp/`).
 
 ---
 

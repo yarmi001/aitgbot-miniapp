@@ -76,11 +76,11 @@ def test_validate_handles_unicode_username():
 
 
 def test_validate_rejects_tampered_field():
-    # Build init_data deterministically (no auth_date or id collision in URL).
+    # sign_init_data uses compact JSON (separators=(",", ":")) — no spaces — so
+    # URL-encoded values omit `%20` around colons between fields.
     init = sign_init_data(TelegramUser(id=999_999_999), "BOT_TOKEN")
-    # The user field renders as `user={"id": 999999999, ...}` — tamper the id only.
     tampered = init.replace(
-        '"id": 999999999', '"id": 1'
+        "%22id%22%3A999999999", "%22id%22%3A1"
     )
     assert tampered != init, "sanity check: tamper must differ"
     with pytest.raises(ValueError):
