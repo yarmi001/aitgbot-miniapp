@@ -1,17 +1,21 @@
 import re
 import logging
 from aiogram import Router
-from aiogram.types import Message
+from aiogram.types import (
+    Message,
+    InlineKeyboardMarkup,
+    InlineKeyboardButton,
+    WebAppInfo,
+    BotCommand,
+)
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 from sqlalchemy.orm import selectinload
+from app.core.config import settings
 from app.services.user_service import UserService
-from app.services.digest_service import (
-    send_digest_to_user,
-    DIGEST_MAX_COUNT,
-)
+from app.services.digest_service import send_digest_to_user, DIGEST_MAX_COUNT
 from app.models import Article
 from app.bot.states import SettingsForm
 from app.bot.instance import get_bot
@@ -20,11 +24,24 @@ logger = logging.getLogger(__name__)
 router = Router()
 
 
+def _start_keyboard() -> InlineKeyboardMarkup | None:
+    """Attach an "Open Mini App" button when miniapp_url is set."""
+    if not settings.miniapp_url:
+        return None
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(
+                text="Открыть Mini App",
+                web_app=WebAppInfo(url=settings.miniapp_url),
+            )]
+        ]
+    )
+
+
 @router.message(Command("start"))
 async def cmd_start(message: Message, session: AsyncSession):
-    user_service = UserService(session)
-    await user_service.get_or_create_user(message.from_user.id)
-    await message.answer(
+    await UserService(session).get_or_create_user(message.from_user.id)
+    text = (
         "Привет! Я бот для отслеживания новостей.\n\n"
         "/topics — список доступных тем\n"
         "/subscribe <id> — подписаться на тему\n"
@@ -35,6 +52,7 @@ async def cmd_start(message: Message, session: AsyncSession):
         "/search <запрос> — поиск статей\n"
         "/settings — настройки рассылки"
     )
+    await message.answer(text, reply_markup=_start_keyboard())
 
 
 @router.message(Command("topics"))
@@ -47,7 +65,7 @@ async def cmd_topics(message: Message, session: AsyncSession):
     for t in topics:
         lines.append(f"  {t.id}. {t.name}")
     lines.append("\nИспользуй /subscribe &lt;id&gt; чтобы подписаться.")
-    await message.answer("\n".join(lines), parse_mode="HTML")
+    await message.answer("\n".join(lines), parse_mode="HTML", reply_markup=_start_keyboard())
 
 
 @router.message(Command("subscribe"))
@@ -98,8 +116,6 @@ async def cmd_digest(message: Message, session: AsyncSession):
     await message.answer("Генерирую дайджест...")
     sent = await send_digest_to_user(bot, user, session)
     if not sent:
-        # Either: user has no subscriptions, no new articles, or send failed.
-        # If user has 0 subs, say so explicitly for clarity.
         subs = await UserService(session).get_user_subscriptions(message.from_user.id)
         if not subs:
             await message.answer("У тебя нет подписок. Используй /topics и /subscribe <id>.")
@@ -168,8 +184,8 @@ async def cmd_settings(message: Message, state: FSMContext, session: AsyncSessio
         await message.answer(
             "Включить рассылку дайджестов?\n\n"
             "Введи время в формате <b>HH:MM</b> (UTC), например: <b>08:30</b>\n"
-            "Или /cancel для отмены. Оставь 00:00 и я не буду слать дайджест.",
-            parse_mode="HTML"
+            "Или /cancel для отмены.",
+            parse_mode="HTML",
         )
     else:
         await message.answer(
@@ -177,7 +193,7 @@ async def cmd_settings(message: Message, state: FSMContext, session: AsyncSessio
             f"  Время дайджеста: <b>{user.digest_time}</b> (UTC)\n"
             f"  Количество статей: <b>{user.digest_count}</b>\n\n"
             "Введи новое время в формате <b>HH:MM</b> (UTC) или /cancel.",
-            parse_mode="HTML"
+            parse_mode="HTML",
         )
     await state.set_state(SettingsForm.waiting_for_time)
 
@@ -205,7 +221,7 @@ async def process_settings_time(message: Message, state: FSMContext):
     await message.answer(
         f"Время: <b>{time_str}</b> UTC.\n"
         f"Теперь введи количество статей в дайджесте (1–{DIGEST_MAX_COUNT}):",
-        parse_mode="HTML"
+        parse_mode="HTML",
     )
     await state.set_state(SettingsForm.waiting_for_count)
 
@@ -223,8 +239,25 @@ async def process_settings_count(message: Message, state: FSMContext, session: A
     await session.commit()
     await state.clear()
     await message.answer(
-        f"Настройки сохранены:\n"
-        f"  Время: <b>{user.digest_time}</b> UTC\n"
+        f"Настройки сохранены:\n  Время: <b>{user.digest_time}</b> UTC\n"
         f"  Статей: <b>{user.digest_count}</b>",
-        parse_mode="HTML"
+        parse_mode="HTML",
     )
+
+
+async def setup_bot_menu():
+    """Register /start + /topics etc. and a Mini App menu button (Telegram side)."""
+    bot = get_bot()
+    if not bot:
+        return
+    await bot.set_my_commands([
+        BotCommand(command="start", description="Запустить бота"),
+        BotCommand(command="topics", description="Список тем"),
+        BotCommand(command="subscribe", description="Подписаться на тему"),
+        BotCommand(command="unsubscribe", description="Отписаться от темы"),
+        BotCommand(command="mysubs", description="Мои подписки"),
+        BotCommand(command="digest", description="Получить дайджест сейчас"),
+        BotCommand(command="latest", description="Последние новости"),
+        BotCommand(command="search", description="Поиск"),
+        BotCommand(command="settings", description="Настройки рассылки"),
+    ])

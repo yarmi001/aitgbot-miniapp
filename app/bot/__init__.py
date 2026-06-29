@@ -33,4 +33,11 @@ def create_bot_and_dp():
 
 async def start_polling():
     bot, dp = create_bot_and_dp()
+    try:
+        from app.bot.handlers import setup_bot_menu
+        await setup_bot_menu()
+    except Exception:
+        # menu registration is a nice-to-have; never block polling
+        import logging
+        logging.getLogger(__name__).exception("setup_bot_menu failed")
     await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())

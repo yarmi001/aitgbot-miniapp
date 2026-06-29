@@ -1,21 +1,148 @@
-# AI TG Bot + MiniApp — Backend
+# AI News Telegram Bot + Mini App
+
+Telegram-бот, который по расписанию собирает новости из RSS, прогоняет каждую
+статью через LLM (OpenRouter), назначает ей тему и шлёт пользователю дайджест в
+указанное время. Управление подписками, время доставки и статистика читаются из
+встроенного Telegram Mini App.
+
+---
 
 ## Стек
 
-| Компонент | Версия |
-|-----------|--------|
-| Python | 3.13 |
-| FastAPI | 0.115.x |
-| aiogram | 3.13.x |
-| SQLAlchemy (async) | 2.0.x |
-| Alembic | 1.13.x |
-| asyncpg | ≥0.30.0 |
-| feedparser | 6.0.x |
-| aiohttp | 3.10.x |
-| openai SDK | ≥1.52 (OpenRouter) |
-| APScheduler | 3.10.x |
-| PostgreSQL | 16 |
-| Docker Compose | v2 |
+| Слой | Технология |
+|------|-----------|
+| Backend | FastAPI 0.115, Python 3.13 |
+| Бот | aiogram 3.13 (polling) |
+| ORM + миграции | SQLAlchemy 2.0 async, Alembic |
+| БД | PostgreSQL 16 / SQLite (для тестов) |
+| LLM | OpenRouter (OpenAI-совместимый API) |
+| Async HTTP | aiohttp |
+| Планировщик | APScheduler |
+| Парсинг RSS | feedparser |
+| **Mini App** | **React 18 + Vite + TailwindCSS** |
+| Тесты | pytest, pytest-asyncio, httpx |
+
+---
+
+## Архитектура
+
+```
+┌─────────────────┐    poll    ┌───────────────────┐
+│  Telegram Bot   │ ─────────► │   FastAPI (app/)  │
+│   (aiogram)     │            │                   │
+└─────────────────┘            │  ┌─ routers ─────┐ │
+                               │  │   /health     │ │ ◄── SELECT 1 (real ping)
+┌─────────────────┐  initData  │  │   /articles   │ │
+│  Mini App       │ ─────────► │  │   /api/*      │ │ ◄── HMAC-SHA256 verified
+│ (React/Tailwind)│ + REST     │  └───────────────┘ │
+└────────┬────────┘            │  ┌─ services ────┐ │
+         │ Web App SDK         │  │ users, digest │ │
+         └──────────────────►  │  └───────────────┘ │
+
+         RSS feeds          ┌───── parsers ─────────┐
+  ──► aiohttp + feedparser ──► topics + summary     ─┘
+                              │
+                              ▼
+                     ┌──────────────────┐
+                     │   PostgreSQL 16  │
+                     └──────────────────┘
+
+Background tasks (APScheduler):
+ • RSS parse every PARSE_INTERVAL seconds
+ • Digest check every minute (per-user send if digest_time matches)
+```
+
+### Секции компонентов
+
+- `app/core/telegram_auth.py` — HMAC-SHA256 валидация Telegram `initData`. **Без неё ни один `/api/*` запрос не выполнится.**
+- `app/core/llm.py` — клиент OpenRouter (через `AsyncOpenAI(base_url=...)`), JSON-mode с fallback на regex при сбое парсинга JSON.
+- `app/parsers/rss_parser.py` — async HTTP, пакетная дедуп-выборка (1 запрос на все URL фида), нормализация темы через локальный `topic_map`, разделение `aiohttp.ClientSession` по фидам для устойчивости к падению сети.
+- `app/services/digest_service.py` — рассылка дайджестов с per-user изоляцией в `try/except`, пустые дайджесты НЕ отправляются и НЕ двигают `last_digest_at`.
+- `app/core/scheduler.py` — APScheduler с подписчиком `EVENT_JOB_ERROR` для фонового мониторинга.
+- `app/main.py` — lifespan с `except`-обёрткой вокруг каждой фоновой задачи: падение одной не убивает весь app.
+- `miniapp/` — Vite + React, в одну страницу, 4 вкладки (Лента/Подписки/Настройки/Статистика). Запросы идут с `Authorization: tma <initData>`.
+
+---
+
+## Запуск (2 шага)
+
+### 1. Подготовка `.env`
+
+```bash
+cp .env.example .env
+# Открыть .env и подставить:
+#   TELEGRAM_BOT_TOKEN     — от @BotFather
+#   MINIAPP_URL            — абсолютный URL опубликованной Mini App
+#   OPENROUTER_API_KEY     — оставить пустым, если AI не нужен
+```
+
+### 2. Подъём через Docker Compose
+
+```bash
+docker compose up --build
+```
+
+Что произойдёт:
+1. Поднимется PostgreSQL (`postgres_data` volume).
+2. Multi-stage Dockerfile: сначала собирается Mini App (`npm ci && npm run build`), затем backend ставит зависимости из `requirements.txt`.
+3. Перед `uvicorn` команда `alembic upgrade head` применит все миграции (создаст таблицы, засеет 8 тем, переведёт рассылку в opt-in).
+4. Backend стартует на `http://localhost:8000`. Mini App доступна на `/miniapp/`.
+
+End-point summary:
+- `GET  http://localhost:8000/health`        — health-check + ping Postgres
+- `GET  http://localhost:8000/api/feed`     — ваша лента (требуется initData)
+- `GET  http://localhost:8000/miniapp/`     — статически собранное Mini App
+
+В Telegram: откройте бот → `/start` → кнопка **«Открыть Mini App»** появится, как только заполнен `MINIAPP_URL` в `.env`.
+
+---
+
+## Локальная разработка
+
+```bash
+# Backend в одном терминале (с автоперезагрузкой)
+docker compose up db -d
+poetry install  # или pip install -r requirements.txt
+alembic upgrade head
+uvicorn app.main:app --reload
+
+# Mini App в другом терминале (с HMR)
+cd miniapp
+npm install
+npm run dev  # http://localhost:5173
+```
+
+Vite dev-server делает запросы в `/api/*` напрямую к FastAPI; CORS для
+`localhost:5173` уже открыт в `app/main.py`.
+
+### Прод-деплой с одной точки
+
+Для опубликованного по HTTPS домена выставите:
+```bash
+MINIAPP_URL=https://your-domain.com/miniapp/
+PUBLIC_BASE_URL=https://your-domain.com  # или telegram-web-app-fqdn
+```
+
+Telegram мини-апп должен загружаться через HTTPS. Cloudflare Tunnel или
+nginx-reverse-proxy вполне подходят.
+
+---
+
+## Тестирование
+
+```bash
+PYTHONPATH=. pytest          # 37 тестов
+PYTHONPATH=. pytest -m "asyncio"  # только async
+```
+
+Покрывает:
+- `tests/test_auth.py` — HMAC-SHA256 initData (round-trip, tamper, expiry, unicode, missing fields)
+- `tests/test_user_service.py` — `get_or_create_user`, subscribe/unsubscribe, sort
+- `tests/test_digest.py` — фильтр по `last_digest_at`, skip empty, rollback при сбое `send_message`
+- `tests/test_rss_parser.py` — mocked aiohttp, batch dedup, AI on/off, case-insensitive topic lookup, устойчивость парсера к падению одного фида
+- `tests/test_api.py` — auth boundary (401 на отсутствие/мусор initData), `selectinload`, pagination, `/api/reads` идемпотентность, `/api/stats` после прочтения
+
+Тесты используют SQLite в `:memory:`, не требуют запущенного Postgres.
 
 ---
 
@@ -24,133 +151,114 @@
 ```
 .
 ├── app/
-│   ├── main.py                       # FastAPI app, lifespan (бот + APScheduler + auto-migrations)
+│   ├── main.py                          # FastAPI entry + CORS + lifespan + Mini App static mount
 │   ├── core/
-│   │   ├── config.py                 # pydantic-settings (.env)
-│   │   ├── database.py               # Async SQLAlchemy engine/session
-│   │   ├── llm.py                    # OpenRouter client, summarize_article()
-│   │   └── scheduler.py              # APScheduler: RSS parsing + digest check
-│   ├── models/__init__.py            # ORM-модели всех таблиц
+│   │   ├── config.py                    # pydantic-settings (.env)
+│   │   ├── database.py                  # async SQLAlchemy engine
+│   │   ├── telegram_auth.py             # HMAC-SHA256 validation of initData
+│   │   ├── llm.py                       # OpenRouter client + summarize_article()
+│   │   └── scheduler.py                 # APScheduler with error listener
+│   ├── models/__init__.py               # All ORM tables (tg_id BigInt, JSON, etc.)
 │   ├── routers/
-│   │   ├── health.py                 # GET /health (проверяет БД)
-│   │   ├── articles.py               # GET /articles/ (response_model, pagination, eager topic)
-│   │   ├── api.py                    # REST API для Mini App (/api/*)
-│   │   └── schemas.py                # Pydantic-схемы
+│   │   ├── health.py                    # SELECT 1 health-check
+│   │   ├── articles.py                  # Admin feed
+│   │   ├── api.py                       # /api/* REST API (all auth-protected)
+│   │   └── schemas.py                   # Pydantic response models
 │   ├── services/
-│   │   ├── user_service.py           # CRUD пользователей и подписок
-│   │   └── digest_service.py         # Сборка и отправка дайджестов (per-user isolation)
-│   ├── parsers/
-│   │   └── rss_parser.py             # feedparser + AI + batch dedup + UTC published_at
+│   │   ├── user_service.py
+│   │   └── digest_service.py            # per-user error isolation
+│   ├── parsers/rss_parser.py            # aiohttp + feedparser + batch dedup
 │   └── bot/
-│       ├── instance.py               # Singleton Bot
-│       ├── __init__.py               # Bot + Dispatcher + DB middleware (rollback on error)
-│       ├── handlers.py               # Команды бота (eager topic loading)
-│       └── states.py                 # FSM States для /settings
+│       ├── instance.py, __init__.py, handlers.py, states.py
+├── miniapp/                             # React 18 + Vite + Tailwind
+│   ├── src/
+│   │   ├── main.tsx, App.tsx, api.ts, index.css, types.ts, App.css
+│   ├── public/
+│   ├── package.json, vite.config.ts, tsconfig.json, tailwind.config.js
+│   └── index.html
 ├── alembic/
-│   ├── env.py / script.py.mako
+│   ├── env.py, script.py.mako
 │   └── versions/
-│       ├── 0001_init_tables.py       # Базовые таблицы (tg_id — BigInteger)
-│       ├── 0002_seed_topics.py       # 8 начальных тем
-│       ├── 0003_user_digest_fields.py  # digest_time/count/last_digest_at
-│       └── 0004_digest_opt_in.py     # drop server_default 09:00, NULL for existing
-├── alembic.ini
-├── docker-compose.yml                # app: alembic upgrade head && uvicorn
-├── Dockerfile
-└── requirements.txt
+│       ├── 0001_init_tables.py          # tg_id = BigInteger
+│       ├── 0002_seed_topics.py
+│       ├── 0003_user_digest_fields.py
+│       └── 0004_digest_opt_in.py        # digest time NULL by default
+├── tests/
+│   ├── conftest.py                      # SQLite + isolated DB per test
+│   └── test_auth.py / test_api.py / test_user_service.py / test_digest.py / test_rss_parser.py
+├── Dockerfile                           # Multi-stage: builds Mini App, then backend
+├── docker-compose.yml                   # db + app services
+├── pyproject.toml                       # pytest config
+└── README.md
 ```
 
 ---
 
-## База данных
-
-- **users** — `id`, `tg_id` (BigInteger), `settings`, `digest_time`, `digest_count`, `last_digest_at`
-- **topics** — `id`, `name`
-- **articles** — `id`, `url` (unique), `title`, `summary`, `topic_id`, `published_at`
-- **user_subscriptions** — `user_id` + `topic_id` (M2M)
-- **read_history** — `user_id`, `article_id`, `read_at` (заполняется из Mini App на этапе 3)
-
-Начальные темы: Технологии, Наука, Политика, Экономика, Спорт, Культура, Здоровье, Мир.
-
-`digest_time` хранит `NULL` пока пользователь не настроил рассылку через `/settings` — дайджесты рассылаются только по явному согласию.
-
----
-
-## Telegram-бот
+## Что умеет бот
 
 | Команда | Описание |
 |---------|----------|
-| `/start` | Регистрация пользователя |
-| `/topics` | Список тем |
-| `/subscribe <id>` | Подписаться на тему |
-| `/unsubscribe <id>` | Отписаться от темы |
-| `/mysubs` | Список подписок |
-| `/digest` | Получить дайджест прямо сейчас |
-| `/latest` | Последние 5 статей |
-| `/search <запрос>` | Поиск (ILIKE по title + summary) |
-| `/settings` | FSM-диалог: время доставки + кол-во статей (1–50) |
+| `/start` | Регистрация + кнопка «Открыть Mini App» |
+| `/topics` | Список всех тем (с кнопкой Mini App) |
+| `/subscribe <id>` / `/unsubscribe <id>` | Подписка |
+| `/mysubs` | Мои подписки |
+| `/digest` | Дайджест по требованию (только если есть новое) |
+| `/latest` | Последние 5 статей с темами |
+| `/search <запрос>` | Поиск по ILIKE (title+summary) |
+| `/settings` | FSM-диалог: HH:MM UTC + кол-во (1–50) |
 | `/cancel` | Отмена FSM |
 
 ---
 
 ## REST API для Mini App
 
-Все эндпоинты требуют заголовок `X-Telegram-Id: <tg_id>`. **Безопасность**: чтение и запись через `get_authenticated_user` — пользователь ДОЛЖЕН существовать (создаётся через `/start` в боте). Поведение для Mini App на этапе 3 — валидация Telegram `initData` (HMAC-SHA256 по токену бота).
+Все эндпоинты ниже требуют авторизацию (один из вариантов):
+- `Authorization: tma <initData>` — реальный путь из Telegram WebApp SDK
+- `Authorization: tma <initData>` через `X-Telegram-Init-Data` — то же самое
+
+В **dev** (`DEBUG=true`) дополнительно работает заголовок `X-Telegram-Id` для удобства cURL/postman — но в production он отключен (см. `app/routers/api.py:get_current_user`).
 
 | Метод | Путь | Описание |
 |-------|------|----------|
-| GET | `/health` | Healthcheck (проверяет SELECT 1) |
-| GET | `/articles/` | Все статьи (`limit`, `offset`) |
-| GET | `/api/feed` | Лента по подпискам (`limit`, `offset`) |
-| GET | `/api/topics` | Все темы |
+| GET | `/health` | Health-check БД + статуса |
+| GET | `/articles/` | Все статьи (для отладки) |
+| GET | `/api/feed?limit&offset` | Лента по подпискам |
+| GET | `/api/topics` | Темы |
 | GET | `/api/subscriptions` | Подписки |
-| POST | `/api/subscriptions` | Подписаться `{"topic_id": N}` |
+| POST | `/api/subscriptions` | Подписаться |
 | DELETE | `/api/subscriptions/{topic_id}` | Отписаться |
-| GET | `/api/settings` | Настройки |
-| PUT | `/api/settings` | Обновить `digest_time`, `digest_count` |
-| GET | `/api/stats` | Заготовка этапа 3 (`stage3_ready=false`) — `read_history` пока не заполняется |
+| GET | `/api/settings` | Настройки рассылки |
+| PUT | `/api/settings` | Изменить `digest_time`, `digest_count` |
+| POST | `/api/reads` | Отметить статью прочитанной (идемпотентно) |
+| GET | `/api/stats` | Прочитано + топ темы |
+
+Безопасность:
+- Все `/api/*` проверяют HMAC-SHA256 подпись `initData` относительно токена бота.
+- Внешний ползователь не получит чужих подписок/настроек.
 
 ---
 
-## AI Суммаризация
+## Ограничения и планы
 
-Если задан `OPENROUTER_API_KEY`, при парсинге статья прогоняется через LLM (OpenRouter), возвращающую `summary` (2–3 предложения) и `topic`. Тема нормализуется через кейс-инсенситивное сравнение с БД, перед каждым прогоном парсер загружает все темы одним запросом.
-
-Если ключ пустой — используется fallback: первые 500 символов сырого текста, `topic_id` остаётся `NULL`.
-
----
-
-## Фоновые задачи (APScheduler)
-
-| Задача | Расписание |
-|--------|-----------|
-| RSS парсинг | Каждые `PARSE_INTERVAL` секунд |
-| Проверка дайджестов | Каждую минуту — пользователям у которых `digest_time == now(UTC).HH:MM` |
-
-Каждый пользователь изолирован в `try/except` — одно падение не ломает рассылку остальным. Пустые дайджесты не отправляются и не двигают `last_digest_at`.
+- **AI**: при отсутствии `OPENROUTER_API_KEY` используется fallback (первые 500 символов raw-текста), `topic_id` остаётся `NULL`.
+- **Polling, не Webhook**: на этапе 3 webhook не нужен. Если потребуется, см. `Bot.set_webhook()`.
+- **Read history** заполняется из Mini App через `/api/reads`. Без заходов в Mini App `/api/stats` вернёт `total_read=0`.
+- **Дифф фид по темам** работает через лёгкий case-insensitive lookup списка тем (`_load_topic_map`). Если модель вернёт «technology» вместо «Технологии» — статья останется без темы. Полное решение требует NLU.
+- **Тесты** покрывают backend и интеграцию Mini App → auth, но сам SPA тестируется вручную (Vitest feasible, см. `miniapp/`).
 
 ---
 
-## Быстрый старт
+## Как скопировать и запустить за 2 минуты
 
 ```bash
+git clone <repo>
+cd aitgbot+miniapp
 cp .env.example .env
-# вставить TELEGRAM_BOT_TOKEN и (опционально) OPENROUTER_API_KEY
+# открой .env, вставь TELEGRAM_BOT_TOKEN (и, опционально, OPENROUTER_API_KEY)
+# (опционально) впиши MINIAPP_URL=https://your-public-domain.com/miniapp/
+
 docker compose up --build
 ```
 
-Миграции применяются автоматически перед запуском uvicorn (см. `command` в `docker-compose.yml`).
-
----
-
-## Переменные окружения
-
-| Переменная | Описание |
-|------------|----------|
-| `DATABASE_URL` | Строка `postgresql+asyncpg://` |
-| `POSTGRES_USER` / `PASSWORD` / `DB` | Параметры PostgreSQL |
-| `TELEGRAM_BOT_TOKEN` | Токен от @BotFather |
-| `DEBUG` | Режим SQLAlchemy echo (`true`/`false`) |
-| `RSS_SOURCES` | JSON-массив URL источников |
-| `PARSE_INTERVAL` | Интервал парсинга в секундах |
-| `OPENROUTER_API_KEY` | OpenRouter API ключ (пусто — AI выключен) |
-| `OPENROUTER_MODEL` | Модель (по умолчанию `mistralai/mistral-7b-instruct:free`) |
+Бот запустится в Telegram (если указали токен), Mini App отдастся из `/miniapp/`,
+осталось настроить публичный HTTPS-домен для реального доступа Web App SDK.

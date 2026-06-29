@@ -8,6 +8,7 @@ class Settings(BaseSettings):
     postgres_password: str = "postgres"
     postgres_db: str = "newsdb"
     telegram_bot_token: str = ""
+    miniapp_url: str = ""  # absolute URL of the deployed Mini App; empty hides buttons
     fastapi_host: str = "0.0.0.0"
     fastapi_port: int = 8000
     debug: bool = False
